@@ -1,0 +1,9 @@
+# Config & Parquet storage
+python-dotenv
+pyarrow
+
+# Streaming & Silver transformation
+confluent-kafka
+duckdb
+dbt-duckdb
+kafka-python-ng
