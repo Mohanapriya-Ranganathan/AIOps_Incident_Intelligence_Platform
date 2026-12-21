@@ -1,0 +1,14 @@
+{
+    "status": "failed",
+    "bronze_input": "C:\\Users\\mohan\\Documents\\Greenbootcamps_Mohana\\AIOps_Incident_Intelligence_Platform\\transforms\\data\\bronze",
+    "silver_output": "C:\\Users\\mohan\\Documents\\Greenbootcamps_Mohana\\AIOps_Incident_Intelligence_Platform\\transforms\\data\\silver\\hdfs_logs_silver.parquet",
+    "input_records": 0,
+    "output_records": 0,
+    "duplicates_removed": 0,
+    "parsed_records": 0,
+    "unparsed_records": 0,
+    "failed_records": 0,
+    "started_at": "2026-12-18T21:55:49.678968+00:00",
+    "completed_at": "2026-12-18T21:55:49.678968+00:00",
+    "error": "Bronze input does not exist: C:\\Users\\mohan\\Documents\\Greenbootcamps_Mohana\\AIOps_Incident_Intelligence_Platform\\transforms\\data\\bronze"
+}

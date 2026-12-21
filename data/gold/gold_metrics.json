@@ -1,0 +1,23 @@
+{
+    "status": "success",
+    "started_at": "2026-12-18T22:14:34.830326+00:00",
+    "completed_at": "2026-12-18T22:14:35.103963+00:00",
+    "input_path": "C:\\Users\\mohan\\Documents\\Greenbootcamps_Mohana\\AIOps_Incident_Intelligence_Platform\\data\\silver\\hdfs_logs_silver.parquet",
+    "input_files": 1,
+    "input_records": 500,
+    "output_directory": "C:\\Users\\mohan\\Documents\\Greenbootcamps_Mohana\\AIOps_Incident_Intelligence_Platform\\data\\gold",
+    "event_metrics_records": 5,
+    "component_health_records": 5,
+    "block_incident_records": 126,
+    "total_error_events": 0,
+    "total_warning_events": 0,
+    "parsed_events": 500,
+    "unparsed_events": 0,
+    "distinct_components": 5,
+    "distinct_blocks": 78,
+    "incident_candidates": 0,
+    "failed_records": 0,
+    "execution_time_seconds": 0.263,
+    "error": null,
+    "metrics_file": "C:\\Users\\mohan\\Documents\\Greenbootcamps_Mohana\\AIOps_Incident_Intelligence_Platform\\data\\gold\\gold_metrics.json"
+}

@@ -1,0 +1,11 @@
+{
+    "layer": "bronze",
+    "status": "succeeded",
+    "timestamp": "2026-12-18T21:55:49.170320+00:00",
+    "records_consumed": 500,
+    "records_written": 500,
+    "failed_records": 0,
+    "records_not_persisted": 0,
+    "commit_retries_used": 0,
+    "error": null
+}
