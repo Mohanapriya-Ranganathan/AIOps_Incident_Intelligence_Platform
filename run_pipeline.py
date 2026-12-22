@@ -1,46 +1,16 @@
-
 """
 run_pipeline.py
 
-End-to-end orchestration for the AIOps Incident Intelligence Platform.
-
-Pipeline:
-    Raw Logs
-       |
-       v
-    Redpanda / Kafka
-       |
-       v
-    Producer
-       |
-       v
-    Bronze Consumer
-       |
-       v
-    Bronze Parquet
-       |
-       v
-    Silver Transformation
-       |
-       v
-    Silver Parquet
-       |
-       v
-    Gold Transformation
-       |
-       v
-    Gold Analytics Parquet
-
-Technology:
-    Python
-    Kafka
-    Redpanda
-    DuckDB
-    Parquet
+End-to-end orchestration for the AIOps Incident Intelligence Platform,
+driven by config/pipeline_config.json (or --pipeline-config), with
+per-dataset Bronze / Silver / Gold directories and metrics.
 """
 
 import argparse
+import json
 import logging
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -49,241 +19,205 @@ from pathlib import Path
 
 
 # ==================================================
-# 1. PROJECT PATHS
+# 1. PROJECT PATHS & DEFAULTS
 # ==================================================
 
 BASE_DIR = Path(__file__).resolve().parent
 
-DEFAULT_LOG_FILE = (
-    BASE_DIR
-    / "data"
-    / "raw"
-    / "HDFS_v1"
-    / "HDFS.log"
-)
+DEFAULT_PIPELINE_CONFIG = BASE_DIR / "config" / "pipeline_config.json"
 
-PRODUCER_SCRIPT = (
-    BASE_DIR
-    / "replay"
-    / "producer.py"
-)
-
-BRONZE_SCRIPT = (
-    BASE_DIR
-    / "consumers"
-    / "bronze_consumer.py"
-)
-
-SILVER_SCRIPT = (
-    BASE_DIR
-     / "transforms"
-    / "silver_transform.py"
-)
-
-GOLD_SCRIPT = (
-    BASE_DIR
-    / "transforms"
-    / "gold_transform.py"
-)
-
-
-# ==================================================
-# 2. OUTPUT DIRECTORIES
-# ==================================================
+PRODUCER_SCRIPT = BASE_DIR / "replay" / "producer.py"
+BRONZE_SCRIPT = BASE_DIR / "consumers" / "bronze_consumer.py"
+SILVER_SCRIPT = BASE_DIR / "transforms" / "silver_transform.py"
+GOLD_SCRIPT = BASE_DIR / "transforms" / "gold_transform.py"
 
 OUTPUT_DIR = BASE_DIR / "output"
+BRONZE_ROOT = BASE_DIR / "data" / "bronze"
+SILVER_ROOT = BASE_DIR / "data" / "silver"
+GOLD_ROOT = BASE_DIR / "data" / "gold"
 
-BRONZE_OUTPUT_DIR = (
-    BASE_DIR
-    / "data"
-    / "bronze"
-)
-
-SILVER_OUTPUT_DIR = (
-    BASE_DIR
-    / "data"
-    / "silver"
-)
-
-GOLD_OUTPUT_DIR = (
-    BASE_DIR
-    / "data"
-    / "gold"
-)
+DEFAULT_BOOTSTRAP = "127.0.0.1:9092"
 
 
 # ==================================================
-# 3. METRICS FILES
-# ==================================================
-
-PRODUCER_METRICS_FILE = (
-    OUTPUT_DIR
-    / "producer_metrics.json"
-)
-
-BRONZE_METRICS_FILE = (
-    BRONZE_OUTPUT_DIR
-    / "bronze_metrics.json"
-)
-
-SILVER_METRICS_FILE = (
-    SILVER_OUTPUT_DIR
-    / "silver_metrics.json"
-)
-
-GOLD_METRICS_FILE = (
-    GOLD_OUTPUT_DIR
-    / "gold_metrics.json"
-)
-
-
-# ==================================================
-# 4. PARQUET OUTPUT FILES
-# ==================================================
-
-SILVER_OUTPUT_FILE = (
-    SILVER_OUTPUT_DIR
-    / "hdfs_logs_silver.parquet"
-)
-
-
-# ==================================================
-# 5. KAFKA CONFIGURATION
-# ==================================================
-
-KAFKA_BOOTSTRAP = "localhost:9092"
-
-KAFKA_TOPIC = "raw-logs"
-
-DEFAULT_DATASET = "hdfs"
-
-
-# ==================================================
-# 6. LOGGING
+# 2. LOGGING
 # ==================================================
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-    ],
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
 
 logger = logging.getLogger("aiops_pipeline")
 
 
+def resolve_project_path(value: str | Path) -> Path:
+    path = Path(value).expanduser()
+    return path.resolve() if path.is_absolute() else (BASE_DIR / path).resolve()
+
+
+def bronze_dir(dataset: str) -> Path:
+    return BRONZE_ROOT / dataset
+
+
+def silver_dir(dataset: str) -> Path:
+    return SILVER_ROOT / dataset
+
+
+def gold_dir(dataset: str) -> Path:
+    return GOLD_ROOT / dataset
+
+
+def silver_output_file(dataset: str) -> Path:
+    return silver_dir(dataset) / f"{dataset}_logs_silver.parquet"
+
+
 # ==================================================
-# 7. COMMAND EXECUTION
+# 3. CONFIG LOADING
 # ==================================================
 
-def run_command(
-    command: list[str],
-    description: str,
-) -> None:
-    """
-    Execute a subprocess command.
+def load_json_object(path: Path, label: str) -> dict:
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} not found: {path}")
+    with path.open("r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} must be a JSON object: {path}")
+    return data
 
-    Raise an exception if the command fails.
-    """
 
-    logger.info("=" * 70)
-    logger.info("STARTING: %s", description)
-    logger.info("COMMAND: %s", " ".join(command))
-    logger.info("=" * 70)
+def normalize_dataset_name(name: str) -> str:
+    norm = str(name).strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", norm):
+        raise ValueError(f"Invalid dataset name: '{name}'")
+    return norm
 
-    result = subprocess.run(
-        command,
-        cwd=BASE_DIR,
-        check=False,
-    )
 
-    if result.returncode != 0:
+def select_enabled_datasets(
+    pipeline_cfg: dict,
+    dataset_override: str | None,
+) -> list[tuple[str, dict, Path]]:
+    datasets_cfg = pipeline_cfg.get("datasets")
+    if not isinstance(datasets_cfg, dict) or not datasets_cfg:
+        raise ValueError("pipeline_config.json is missing a non-empty 'datasets' object.")
 
-        raise RuntimeError(
-            f"{description} failed with exit code "
-            f"{result.returncode}"
+    override_norm = normalize_dataset_name(dataset_override) if dataset_override else None
+    selected = []
+    seen_keys = set()
+
+    for name, entry in datasets_cfg.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Dataset entry '{name}' must be a JSON object.")
+
+        norm_name = normalize_dataset_name(name)
+        if norm_name in seen_keys:
+            raise ValueError(f"Duplicate normalized dataset key in pipeline config: '{norm_name}'")
+        seen_keys.add(norm_name)
+
+        enabled = entry.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"datasets.{name}.enabled must be a JSON boolean.")
+
+        if override_norm:
+            if norm_name != override_norm:
+                continue
+        elif not enabled:
+            continue
+
+        cfg_rel = entry.get("config_file")
+        if not isinstance(cfg_rel, str) or not cfg_rel.strip():
+            raise ValueError(f"Dataset '{norm_name}' is missing 'config_file'.")
+
+        cfg_path = resolve_project_path(cfg_rel)
+        ds_cfg = load_json_object(cfg_path, f"Dataset config for '{norm_name}'")
+
+        topic = ds_cfg.get("topic")
+        if not isinstance(topic, str) or not topic.strip():
+            raise ValueError(f"Dataset '{norm_name}' config is missing a non-empty 'topic'.")
+
+        selected.append((norm_name, ds_cfg, cfg_path))
+
+    if not selected:
+        if override_norm:
+            raise ValueError(
+                f"Dataset '{override_norm}' was not found in pipeline_config.json."
+            )
+        raise ValueError(
+            "No datasets selected to run. Enable one in pipeline_config.json or pass --dataset."
         )
 
-    logger.info(
-        "COMPLETED: %s",
-        description,
-    )
+    return selected
 
 
 # ==================================================
-# 8. VALIDATE PROJECT FILES
+# 4. COMMAND EXECUTION
+# ==================================================
+
+def format_command(command: list[str]) -> str:
+    return " ".join(shlex.quote(part) for part in command)
+
+
+def run_command(command: list[str], description: str) -> None:
+    logger.info("=" * 70)
+    logger.info("STARTING: %s", description)
+    logger.info("COMMAND: %s", format_command(command))
+    logger.info("=" * 70)
+
+    result = subprocess.run(command, cwd=BASE_DIR, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"{description} failed with exit code {result.returncode}")
+
+    logger.info("COMPLETED: %s", description)
+
+
+# ==================================================
+# 5. VALIDATION & STAGES
 # ==================================================
 
 def validate_project_files(
-    args,
+    enabled_datasets: list[tuple[str, dict, Path]],
+    stages: dict,
 ) -> None:
-    """
-    Validate scripts and input files before execution.
-    """
+    required_scripts = []
+    if stages.get("run_producer", True):
+        required_scripts.append(PRODUCER_SCRIPT)
+    if stages.get("run_consumer", True):
+        required_scripts.append(BRONZE_SCRIPT)
+    if stages.get("run_transformations", True):
+        required_scripts.extend([SILVER_SCRIPT, GOLD_SCRIPT])
 
-    required_files = [
-        PRODUCER_SCRIPT,
-        BRONZE_SCRIPT,
-        SILVER_SCRIPT,
-        GOLD_SCRIPT,
-    ]
+    for script_path in required_scripts:
+        if not script_path.is_file():
+            raise FileNotFoundError(f"Required project file not found: {script_path}")
 
-    for file_path in required_files:
+    for name, ds_cfg, _ in enabled_datasets:
+        raw_file = ds_cfg.get("file")
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            raise ValueError(f"Dataset '{name}' config is missing 'file'.")
+        resolved_raw = resolve_project_path(raw_file)
+        if not resolved_raw.is_file():
+            raise FileNotFoundError(f"Raw log file for '{name}' not found: {resolved_raw}")
 
-        if not file_path.is_file():
-
-            raise FileNotFoundError(
-                f"Required project file not found: {file_path}"
-            )
-
-    if not args.file.is_file():
-
-        raise FileNotFoundError(
-            f"Raw log file not found: {args.file}"
-        )
-
-    logger.info(
-        "Project files validated successfully."
-    )
+    logger.info("Project files and dataset configs validated successfully.")
 
 
-# ==================================================
-# 9. START REDPANDA
-# ==================================================
+def start_redpanda(redpanda_cfg: dict, args) -> None:
+    start_flag = redpanda_cfg.get("start", True)
+    if not isinstance(start_flag, bool):
+        raise ValueError("redpanda.start must be a JSON boolean.")
 
-def start_redpanda(
-    args,
-) -> None:
-    """
-    Start Redpanda using Docker Compose
-    and wait until the cluster is healthy.
-    """
+    should_start = start_flag and not args.skip_docker
 
-    if args.skip_docker:
-
-        logger.info(
-            "Skipping Docker startup. "
-            "Assuming Redpanda is already running."
-        )
-
+    if not should_start:
+        logger.info("Skipping Docker startup. Assuming Redpanda is already running.")
     else:
-
         run_command(
-            [
-                "docker",
-                "compose",
-                "up",
-                "-d",
-                "redpanda",
-            ],
+            ["docker", "compose", "up", "-d", "--remove-orphans", "redpanda"],
             "Starting Redpanda",
         )
 
-    logger.info(
-        "Waiting for Redpanda cluster health..."
-    )
-
+    logger.info("Waiting for Redpanda cluster health...")
     health_command = [
         "docker",
         "compose",
@@ -295,11 +229,7 @@ def start_redpanda(
         "health",
     ]
 
-    for attempt in range(
-        1,
-        args.health_retries + 1,
-    ):
-
+    for attempt in range(1, args.health_retries + 1):
         result = subprocess.run(
             health_command,
             cwd=BASE_DIR,
@@ -307,13 +237,9 @@ def start_redpanda(
             text=True,
             check=False,
         )
-
-        if result.returncode == 0:
-
-            logger.info(
-                "Redpanda cluster is healthy."
-            )
-
+        output_text = f"{result.stdout or ''}\n{result.stderr or ''}"
+        if result.returncode == 0 and re.search(r"Healthy:\s*true", output_text, re.IGNORECASE):
+            logger.info("Redpanda cluster is healthy.")
             return
 
         logger.warning(
@@ -321,502 +247,220 @@ def start_redpanda(
             attempt,
             args.health_retries,
         )
-
         if result.stdout:
             logger.info(result.stdout.strip())
-
         if result.stderr:
             logger.info(result.stderr.strip())
 
         if attempt < args.health_retries:
+            time.sleep(args.health_interval)
 
-            time.sleep(
-                args.health_interval
-            )
-
-    raise RuntimeError(
-        "Redpanda did not become healthy within the configured timeout."
-    )
+    raise RuntimeError("Redpanda did not become healthy within the configured timeout.")
 
 
-# ==================================================
-# 10. RUN PRODUCER
-# ==================================================
-
-def run_producer(
-    args,
-) -> None:
-    """
-    Replay raw logs into Kafka.
-    """
-
+def run_producer_for_dataset(cfg_path: Path) -> None:
     command = [
         sys.executable,
         str(PRODUCER_SCRIPT),
-
-        "--file",
-        str(args.file),
-
-        "--dataset",
-        args.dataset,
-
-        "--topic",
-        args.topic,
-
-        "--bootstrap",
-        args.bootstrap,
-
-        "--limit",
-        str(args.limit),
-
-        "--flush-every",
-        str(args.flush_every),
-
-        "--rate",
-        str(args.rate),
-
-        "--timeout",
-        str(args.timeout),
-
-        "--metrics-file",
-        str(PRODUCER_METRICS_FILE),
+        "--config",
+        str(cfg_path),
     ]
+    run_command(command, f"Kafka Producer ({cfg_path.name})")
 
-    run_command(
-        command,
-        "Kafka Producer",
+
+def run_bronze_consumer(dataset_name: str, ds_cfg: dict, bootstrap: str, args) -> None:
+    out_dir = bronze_dir(dataset_name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = out_dir / "bronze_metrics.json"
+    group_id = args.bronze_group_id or f"bronze-{dataset_name}"
+
+    ds_bootstrap = ds_cfg.get("bootstrap")
+    resolved_bootstrap = (
+        ds_bootstrap.strip()
+        if isinstance(ds_bootstrap, str) and ds_bootstrap.strip()
+        else bootstrap
     )
-
-
-# ==================================================
-# 11. RUN BRONZE CONSUMER
-# ==================================================
-
-def run_bronze_consumer(
-    args,
-) -> None:
-    """
-    Consume Kafka messages and write Bronze Parquet.
-    """
 
     command = [
         sys.executable,
         str(BRONZE_SCRIPT),
-
-        "--topic",
-        args.topic,
-
-        "--bootstrap",
-        args.bootstrap,
-
-        "--group-id",
-        args.bronze_group_id,
-
-        "--output",
-        str(BRONZE_OUTPUT_DIR),
-
-        "--metrics-file",
-        str(BRONZE_METRICS_FILE),
-
-        "--max-messages",
-        str(args.bronze_max_messages),
-
-        "--timeout-ms",
-        str(args.bronze_timeout_ms),
-
-        "--commit-retries",
-        str(args.commit_retries),
+        "--dataset", dataset_name,
+        "--topic", ds_cfg["topic"].strip(),
+        "--bootstrap", resolved_bootstrap,
+        "--group-id", group_id,
+        "--output", str(out_dir),
+        "--metrics-file", str(metrics_path),
+        "--max-messages", str(args.bronze_max_messages),
+        "--timeout-ms", str(args.bronze_timeout_ms),
+        "--commit-retries", str(args.commit_retries),
     ]
-
-    run_command(
-        command,
-        "Bronze Kafka Consumer",
-    )
+    run_command(command, f"Bronze Kafka Consumer ({dataset_name})")
 
 
-# ==================================================
-# 12. RUN SILVER TRANSFORMATION
-# ==================================================
+def run_silver_transform(dataset_name: str) -> Path:
+    in_dir = bronze_dir(dataset_name)
+    out_dir = silver_dir(dataset_name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = silver_output_file(dataset_name)
+    metrics_path = out_dir / "silver_metrics.json"
 
-def run_silver_transform() -> None:
-    """
-    Transform Bronze Parquet into Silver Parquet.
+    command = [
+        sys.executable,
+        str(SILVER_SCRIPT),
+        "--dataset", dataset_name,
+        "--input-dir", str(in_dir),
+        "--output", str(out_file),
+        "--metrics-file", str(metrics_path),
+    ]
+    run_command(command, f"Silver Transformation ({dataset_name})")
 
-    Uses the default paths configured in silver_transform.py.
-    """
-
-    run_command(
-        [
-            sys.executable,
-            str(SILVER_SCRIPT),
-        ],
-        "Silver Transformation",
-    )
-
-    if not SILVER_OUTPUT_FILE.is_file():
-
+    if not out_file.is_file():
         raise FileNotFoundError(
-            "Silver transformation completed, but the expected "
-            f"output file was not found: {SILVER_OUTPUT_FILE}"
+            f"Silver transformation for '{dataset_name}' completed, but output missing: {out_file}"
         )
-
-    logger.info(
-        "Silver Parquet output verified: %s",
-        SILVER_OUTPUT_FILE,
-    )
+    logger.info("Silver Parquet output verified (%s): %s", dataset_name, out_file)
+    return out_file
 
 
-# ==================================================
-# 13. RUN GOLD TRANSFORMATION
-# ==================================================
-
-def run_gold_transform() -> None:
-    """
-    Transform Silver Parquet into Gold analytics datasets.
-    """
-
-    if not SILVER_OUTPUT_FILE.is_file():
-
-        raise FileNotFoundError(
-            "Gold transformation requires Silver Parquet: "
-            f"{SILVER_OUTPUT_FILE}"
-        )
+def run_gold_transform(dataset_name: str, silver_file: Path) -> None:
+    out_dir = gold_dir(dataset_name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = out_dir / "gold_metrics.json"
 
     command = [
         sys.executable,
         str(GOLD_SCRIPT),
-
-        "--input",
-        str(SILVER_OUTPUT_FILE),
-
-        "--output-dir",
-        str(GOLD_OUTPUT_DIR),
-
-        "--metrics-file",
-        str(GOLD_METRICS_FILE),
+        "--dataset", dataset_name,
+        "--input", str(silver_file),
+        "--output-dir", str(out_dir),
+        "--metrics-file", str(metrics_path),
     ]
-
-    run_command(
-        command,
-        "Gold Transformation",
-    )
+    run_command(command, f"Gold Transformation ({dataset_name})")
 
 
-# ==================================================
-# 14. PIPELINE SUMMARY
-# ==================================================
-
-def print_pipeline_summary() -> None:
-    """
-    Display pipeline output locations.
-    """
-
+def print_pipeline_summary(enabled_datasets: list[tuple[str, dict, Path]]) -> None:
     logger.info("")
     logger.info("=" * 70)
     logger.info("AIOPS PIPELINE COMPLETED SUCCESSFULLY")
     logger.info("=" * 70)
-
-    logger.info("Producer metrics:")
-    logger.info("  %s", PRODUCER_METRICS_FILE)
-
-    logger.info("Bronze output:")
-    logger.info("  %s", BRONZE_OUTPUT_DIR)
-
-    logger.info("Bronze metrics:")
-    logger.info("  %s", BRONZE_METRICS_FILE)
-
-    logger.info("Silver output:")
-    logger.info("  %s", SILVER_OUTPUT_FILE)
-
-    logger.info("Silver metrics:")
-    logger.info("  %s", SILVER_METRICS_FILE)
-
-    logger.info("Gold output:")
-    logger.info("  %s", GOLD_OUTPUT_DIR)
-
-    logger.info("Gold metrics:")
-    logger.info("  %s", GOLD_METRICS_FILE)
-
+    for name, ds_cfg, _ in enabled_datasets:
+        producer_metrics = resolve_project_path(
+            ds_cfg.get("metrics_file") or (OUTPUT_DIR / "metrics" / f"{name}_producer_metrics.json")
+        )
+        logger.info("[%s] Producer metrics : %s", name, producer_metrics)
+        logger.info("[%s] Bronze dir       : %s", name, bronze_dir(name))
+        logger.info("[%s] Bronze metrics   : %s", name, bronze_dir(name) / "bronze_metrics.json")
+        logger.info("[%s] Silver output    : %s", name, silver_output_file(name))
+        logger.info("[%s] Silver metrics   : %s", name, silver_dir(name) / "silver_metrics.json")
+        logger.info("[%s] Gold dir         : %s", name, gold_dir(name))
+        logger.info("[%s] Gold metrics     : %s", name, gold_dir(name) / "gold_metrics.json")
     logger.info("=" * 70)
 
 
 # ==================================================
-# 15. ARGUMENT PARSING
+# 6. ARGUMENT PARSING & MAIN
 # ==================================================
 
 def parse_args():
-
     parser = argparse.ArgumentParser(
-        description=(
-            "Run the complete AIOps Incident Intelligence Platform pipeline."
-        )
+        description="Run the AIOps Incident Intelligence Platform pipeline."
     )
-
-    # Raw input configuration.
-
     parser.add_argument(
-        "--file",
+        "--pipeline-config",
         type=Path,
-        default=DEFAULT_LOG_FILE,
-        help="Raw HDFS log input file.",
+        default=DEFAULT_PIPELINE_CONFIG,
+        help="Path to pipeline_config.json.",
     )
-
     parser.add_argument(
         "--dataset",
         type=str,
-        default=DEFAULT_DATASET,
-        help="Dataset name.",
+        default=None,
+        help="Optional override to run a single dataset defined in pipeline_config.json regardless of 'enabled'.",
     )
-
-    # Kafka configuration.
-
-    parser.add_argument(
-        "--topic",
-        type=str,
-        default=KAFKA_TOPIC,
-        help="Kafka topic.",
-    )
-
-    parser.add_argument(
-        "--bootstrap",
-        type=str,
-        default=KAFKA_BOOTSTRAP,
-        help="Kafka bootstrap server.",
-    )
-
-    # Producer configuration.
-
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=500,
-        help="Maximum number of raw log records to produce.",
-    )
-
-    parser.add_argument(
-        "--flush-every",
-        type=int,
-        default=100,
-        help="Producer flush interval.",
-    )
-
-    parser.add_argument(
-        "--rate",
-        type=float,
-        default=0,
-        help="Producer replay rate.",
-    )
-
-    parser.add_argument(
-        "--timeout",
-        type=float,
-        default=30,
-        help="Producer timeout in seconds.",
-    )
-
-    # Bronze configuration.
-
-    parser.add_argument(
-        "--bronze-max-messages",
-        type=int,
-        default=500,
-        help="Maximum Kafka messages consumed by Bronze.",
-    )
-
-    parser.add_argument(
-        "--bronze-group-id",
-        type=str,
-        default="bronze-append-test-001",
-        help="Kafka consumer group ID.",
-    )
-
-    parser.add_argument(
-        "--bronze-timeout-ms",
-        type=int,
-        default=10000,
-        help="Bronze consumer polling timeout in milliseconds.",
-    )
-
-    parser.add_argument(
-        "--commit-retries",
-        type=int,
-        default=3,
-        help="Number of Kafka commit retries.",
-    )
-
-    # Redpanda configuration.
-
-    parser.add_argument(
-        "--skip-docker",
-        action="store_true",
-        help="Skip Docker startup.",
-    )
-
-    parser.add_argument(
-        "--health-retries",
-        type=int,
-        default=20,
-        help="Number of Redpanda health checks.",
-    )
-
-    parser.add_argument(
-        "--health-interval",
-        type=int,
-        default=3,
-        help="Seconds between Redpanda health checks.",
-    )
-
-    # Transformation configuration.
-
-    parser.add_argument(
-        "--skip-silver",
-        action="store_true",
-        help="Skip Silver transformation.",
-    )
-
-    parser.add_argument(
-        "--skip-gold",
-        action="store_true",
-        help="Skip Gold transformation.",
-    )
-
+    parser.add_argument("--bronze-max-messages", type=int, default=100000)
+    parser.add_argument("--bronze-group-id", type=str, default=None)
+    parser.add_argument("--bronze-timeout-ms", type=int, default=10000)
+    parser.add_argument("--commit-retries", type=int, default=3)
+    parser.add_argument("--skip-docker", action="store_true")
+    parser.add_argument("--health-retries", type=int, default=20)
+    parser.add_argument("--health-interval", type=int, default=3)
+    parser.add_argument("--skip-silver", action="store_true")
+    parser.add_argument("--skip-gold", action="store_true")
     return parser.parse_args()
 
 
-# ==================================================
-# 16. MAIN PIPELINE
-# ==================================================
-
 def main() -> int:
-
     args = parse_args()
 
     try:
+        pipeline_cfg = load_json_object(
+            resolve_project_path(args.pipeline_config),
+            "Pipeline config",
+        )
+        redpanda_cfg = pipeline_cfg.get("redpanda", {})
+        if not isinstance(redpanda_cfg, dict):
+            raise ValueError("pipeline_config.json 'redpanda' must be a JSON object.")
 
-        args.file = args.file.expanduser().resolve()
+        stages = pipeline_cfg.get("pipeline", {})
+        if not isinstance(stages, dict):
+            raise ValueError("pipeline_config.json 'pipeline' must be a JSON object.")
 
-        # Validate arguments.
+        cfg_host = redpanda_cfg.get("host")
+        bootstrap = (
+            cfg_host.strip()
+            if isinstance(cfg_host, str) and cfg_host.strip()
+            else DEFAULT_BOOTSTRAP
+        )
 
-        if args.limit <= 0:
-            raise ValueError(
-                "--limit must be greater than zero."
-            )
-
-        if args.flush_every <= 0:
-            raise ValueError(
-                "--flush-every must be greater than zero."
-            )
-
-        if args.rate < 0:
-            raise ValueError(
-                "--rate cannot be negative."
-            )
-
-        if args.timeout <= 0:
-            raise ValueError(
-                "--timeout must be greater than zero."
-            )
+        enabled_datasets = select_enabled_datasets(pipeline_cfg, args.dataset)
 
         if args.bronze_max_messages <= 0:
-            raise ValueError(
-                "--bronze-max-messages must be greater than zero."
-            )
-
+            raise ValueError("--bronze-max-messages must be greater than zero.")
         if args.bronze_timeout_ms <= 0:
-            raise ValueError(
-                "--bronze-timeout-ms must be greater than zero."
-            )
-
+            raise ValueError("--bronze-timeout-ms must be greater than zero.")
         if args.commit_retries < 0:
-            raise ValueError(
-                "--commit-retries cannot be negative."
-            )
-
+            raise ValueError("--commit-retries cannot be negative.")
         if args.health_retries <= 0:
-            raise ValueError(
-                "--health-retries must be greater than zero."
-            )
-
+            raise ValueError("--health-retries must be greater than zero.")
         if args.health_interval <= 0:
-            raise ValueError(
-                "--health-interval must be greater than zero."
-            )
+            raise ValueError("--health-interval must be greater than zero.")
 
-        if args.bronze_max_messages < args.limit:
-            raise ValueError(
-                "--bronze-max-messages should be at least "
-                "equal to --limit."
-            )
+        validate_project_files(enabled_datasets, stages)
+        start_redpanda(redpanda_cfg, args)
 
-        logger.info("=" * 70)
-        logger.info("AIOPS INCIDENT INTELLIGENCE PIPELINE")
-        logger.info("=" * 70)
+        if stages.get("run_producer", True):
+            for _, _, cfg_path in enabled_datasets:
+                run_producer_for_dataset(cfg_path)
 
-        # Step 1: Validate project files.
+        if stages.get("run_consumer", True):
+            for name, ds_cfg, _ in enabled_datasets:
+                run_bronze_consumer(name, ds_cfg, bootstrap, args)
 
-        validate_project_files(args)
+        if stages.get("run_transformations", True):
+            for name, _, _ in enabled_datasets:
+                out_file = silver_output_file(name)
 
-        # Step 2: Start Redpanda.
+                if args.skip_silver:
+                    logger.warning("Skipping Silver transformation for '%s'.", name)
+                    if not out_file.is_file():
+                        raise FileNotFoundError(
+                            f"Cannot continue to Gold for '{name}': existing Silver output not found at {out_file}"
+                        )
+                else:
+                    out_file = run_silver_transform(name)
 
-        start_redpanda(args)
+                if args.skip_gold:
+                    logger.warning("Skipping Gold transformation for '%s'.", name)
+                else:
+                    run_gold_transform(name, out_file)
 
-        # Step 3: Run Kafka producer.
-
-        run_producer(args)
-
-        # Step 4: Run Bronze consumer.
-
-        run_bronze_consumer(args)
-
-        # Step 5: Run Silver transformation.
-
-        if args.skip_silver:
-
-            logger.warning(
-                "Skipping Silver transformation."
-            )
-
-            if not SILVER_OUTPUT_FILE.is_file():
-
-                raise FileNotFoundError(
-                    "Cannot continue to Gold: existing Silver output "
-                    f"not found at {SILVER_OUTPUT_FILE}"
-                )
-
-        else:
-
-            run_silver_transform()
-
-        # Step 6: Run Gold transformation.
-
-        if args.skip_gold:
-
-            logger.warning(
-                "Skipping Gold transformation."
-            )
-
-        else:
-
-            run_gold_transform()
-
-        # Step 7: Display summary.
-
-        print_pipeline_summary()
-
+        print_pipeline_summary(enabled_datasets)
         return 0
 
     except Exception:
-
-        logger.exception(
-            "AIOPS PIPELINE FAILED."
-        )
-
+        logger.exception("AIOPS PIPELINE FAILED.")
         return 1
 
-
-# ==================================================
-# 17. ENTRY POINT
-# ==================================================
 
 if __name__ == "__main__":
     sys.exit(main())

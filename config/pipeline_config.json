@@ -1,0 +1,22 @@
+{
+    "datasets": {
+        "bgl": {
+            "enabled": false,
+            "config_file": "config/bgl_config.json"
+        },
+        "hdfs": {
+            "enabled": true,
+            "config_file": "config/hdfs_config.json"
+        }
+    },
+    "redpanda": {
+        "start": true,
+        "host": "127.0.0.1:9092"
+    },
+    "pipeline": {
+        "run_producer": true,
+        "run_consumer": false,
+        "run_transformations": false,
+        "run_ml": false
+    }
+}

@@ -1,7 +1,8 @@
 services:
   redpanda:
-    image: docker.redpanda.com/redpandadata/redpanda:latest
+    image: docker.redpanda.com/redpandadata/redpanda:${REDPANDA_VERSION:?Set REDPANDA_VERSION in .env}
     container_name: aiops-redpanda
+    restart: unless-stopped
     command:
       - redpanda
       - start
@@ -10,22 +11,29 @@ services:
       - --overprovisioned
       - --node-id=0
       - --kafka-addr=internal://0.0.0.0:29092,external://0.0.0.0:9092
-      - --advertise-kafka-addr=internal://redpanda:29092,external://localhost:9092
+      - --advertise-kafka-addr=internal://redpanda:29092,external://127.0.0.1:9092
     ports:
-      - "9092:9092"
-      - "29092:29092"
+      - "127.0.0.1:9092:9092"
     volumes:
       - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -qE 'Healthy:\\s+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   console:
-    image: docker.redpanda.com/redpandadata/console:latest
+    image: docker.redpanda.com/redpandadata/console:${CONSOLE_VERSION:?Set CONSOLE_VERSION in .env}
     container_name: aiops-redpanda-console
+    profiles: ["console"]
+    restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       KAFKA_BROKERS: redpanda:29092
     depends_on:
-      - redpanda
+      redpanda:
+        condition: service_healthy
 
 volumes:
   redpanda_data:

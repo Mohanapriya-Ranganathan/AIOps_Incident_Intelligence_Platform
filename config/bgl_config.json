@@ -1,0 +1,13 @@
+{
+    "dataset": "bgl",
+    "file": "data/raw/BGL/BGL.log",
+    "topic": "bgl-raw-logs",
+    "bootstrap": "127.0.0.1:9092",
+    "limit": 100000,
+    "flush_every": 50000,
+    "rate": 0,
+    "timeout": 30,
+    "skip_empty": true,
+    "checkpoint_file": "replay/checkpoints/bgl_checkpoint.json",
+    "metrics_file": "output/metrics/bgl_producer_metrics.json"
+}

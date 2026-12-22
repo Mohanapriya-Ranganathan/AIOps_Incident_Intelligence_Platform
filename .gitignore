@@ -222,5 +222,18 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Data folder
+data/bronze/
+data/silver/
+data/gold/
+output/
 data/raw/
 *.npz
+
+# AIOps ingestion outputs, checkpoints, and locks
+output/
+replay/checkpoints/
+*.lock
+
+# Raw log datasets (if not already ignored)
+data/raw/

@@ -8,4 +8,7 @@ pandas
 confluent-kafka
 duckdb
 dbt-duckdb
-kafka-python-ngp
+
+# Kafka / Redpanda producer
+kafka-python
+portalocker
